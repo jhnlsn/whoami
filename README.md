@@ -104,7 +104,7 @@ chmod +x whoami-macos-x86_64
 ```
 
 ### Prerequisites
-- Rust 1.70+ (for building from source)
+- Current stable Rust (2024 edition, tested with 1.101.0)
 - Docker (for containerized deployment)
 
 ### Run with Docker
@@ -112,10 +112,10 @@ chmod +x whoami-macos-x86_64
 **Using GitHub Container Registry:**
 ```bash
 # Default port (3000)
-docker run -p 3000:3000 ghcr.io/jhnlsn/whoami:latest
+docker run -p 127.0.0.1:3000:3000 ghcr.io/jhnlsn/whoami:latest
 
 # Custom port (8080)
-docker run -p 8080:8080 -e PORT=8080 ghcr.io/jhnlsn/whoami:latest
+docker run -p 127.0.0.1:8080:8080 -e PORT=8080 ghcr.io/jhnlsn/whoami:latest
 ```
 
 **Build locally:**
@@ -125,10 +125,10 @@ docker run -p 8080:8080 -e PORT=8080 ghcr.io/jhnlsn/whoami:latest
 docker build -t whoami:latest .
 
 # Run the container (default port)
-docker run -p 3000:3000 whoami:latest
+docker run -p 127.0.0.1:3000:3000 whoami:latest
 
 # Run with custom port
-docker run -p 8080:8080 -e PORT=8080 whoami:latest
+docker run -p 127.0.0.1:8080:8080 -e PORT=8080 whoami:latest
 
 # Visit http://localhost:3000 (or your custom port)
 ```
@@ -141,20 +141,20 @@ git clone https://github.com/jhnlsn/whoami.git
 cd whoami
 
 # Build release binary
-cargo build --release
+cargo build --locked --release
 
 # Run the binary
-./target/release/whoami
+HOST=127.0.0.1 ./target/release/whoami
 ```
 
 ### Custom Port
 
 ```bash
 # Via environment variable
-PORT=8080 cargo run --release
+HOST=127.0.0.1 PORT=8080 cargo run --release
 
 # Or with Docker
-docker run -p 8080:8080 -e PORT=8080 whoami:latest
+docker run -p 127.0.0.1:8080:8080 -e PORT=8080 whoami:latest
 ```
 
 ## Configuration
@@ -163,7 +163,12 @@ The application can be configured via environment variables:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `HOST` | Listen IP address. Use `127.0.0.1` for local development. | `0.0.0.0` |
 | `PORT` | HTTP server port | `3000` |
+
+## Request privacy
+
+The service returns diagnostic information to the caller. Cross-origin reads are available only for the basic IP response. HTML, text and detailed JSON omit cookies, authorization, common API key and token headers. Custom headers may still be shown. Strip any additional credentials at the proxy. Responses disable caching. Access logs include the reported IP, path and user agent, and exclude query strings.
 
 ## Deployment
 
@@ -171,7 +176,7 @@ The application can be configured via environment variables:
 
 1. Build for your target platform:
    ```bash
-   cargo build --release
+   cargo build --locked --release
    ```
 
 2. Copy the binary to your server:
@@ -266,7 +271,7 @@ The service detects client IP addresses in the following priority order:
 2. **X-Real-IP** header
 3. **Socket peer address** (direct connection)
 
-This ensures accurate IP detection when behind proxies, load balancers, or CDNs.
+Only valid IP addresses are used. Forwarding headers can be forged. Configure a trusted reverse proxy to overwrite them before forwarding traffic and restrict direct access to the service. Never use the displayed address for authorization.
 
 ## Performance
 
@@ -285,14 +290,14 @@ This ensures accurate IP detection when behind proxies, load balancers, or CDNs.
 cargo build
 
 # Release build (optimized)
-cargo build --release
+cargo build --locked --release
 ```
 
 ### Test
 
 ```bash
-# Run the server
-cargo run
+# Run the server locally
+HOST=127.0.0.1 cargo run --locked
 
 # Test endpoints
 curl http://localhost:3000/json
@@ -326,7 +331,9 @@ Runs on every push and pull request to `main`:
 - Code formatting check (`cargo fmt`)
 - Linting with Clippy (`cargo clippy`)
 - Build verification on Linux, macOS, and Windows
-- Docker image build test
+- Rust request tests and smoke tests for both container images
+- Cargo Audit, Gitleaks, CodeQL and actionlint
+- Dependency review and conventional title validation on pull requests
 
 ### Release Workflow
 Triggered on version tags (e.g., `v1.0.0`):
@@ -336,6 +343,7 @@ Triggered on version tags (e.g., `v1.0.0`):
   - Windows (x86_64)
 - Creates GitHub releases with attached binaries
 - Builds and pushes multi-platform Docker images to GitHub Container Registry
+- Deploys the ARM64 artifact to the self-hosted Raspberry Pi runner
 
 **To create a release:**
 ```bash
