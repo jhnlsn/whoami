@@ -1,33 +1,22 @@
-use chrono::Local;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::Full;
+use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpListener;
 
-type BoxBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
-
-// Response structure for JSON endpoint
-#[derive(Serialize, Deserialize)]
-struct WhoAmIResponse {
-    ip: String,
-    user_agent: String,
-    headers: HashMap<String, String>,
+#[derive(Serialize)]
+struct ClientInfo<'a> {
+    ip: IpAddr,
+    user_agent: &'a str,
+    headers: BTreeMap<&'a str, &'a str>,
 }
 
-// Simple IP-only response
-#[derive(Serialize, Deserialize)]
-struct SimpleResponse {
-    ip: String,
-}
-
-// HTML template
 const HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -175,173 +164,42 @@ const HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
 </body>
 </html>"#;
 
-// Extract client IP from request headers or peer address
-fn extract_client_ip(req: &Request<Incoming>, peer_addr: SocketAddr) -> String {
-    // Check X-Forwarded-For first (common with proxies/load balancers)
-    if let Some(xff) = req.headers().get("x-forwarded-for") {
-        if let Ok(xff_str) = xff.to_str() {
-            if let Some(first_ip) = xff_str.split(',').next() {
-                return first_ip.trim().to_string();
-            }
-        }
-    }
-
-    // Check X-Real-IP (nginx)
-    if let Some(xri) = req.headers().get("x-real-ip") {
-        if let Ok(ip) = xri.to_str() {
-            return ip.to_string();
-        }
-    }
-
-    // Fallback to peer address
-    peer_addr.ip().to_string()
+fn client_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .or_else(|| headers.get("x-real-ip")?.to_str().ok()?.trim().parse().ok())
+        .unwrap_or(peer)
 }
 
-// Extract user agent from request headers
-fn extract_user_agent(req: &Request<Incoming>) -> String {
-    req.headers()
-        .get("user-agent")
-        .and_then(|ua| ua.to_str().ok())
-        .unwrap_or("Unknown")
-        .to_string()
-}
-
-// Collect all headers into a HashMap
-fn collect_headers(req: &Request<Incoming>) -> HashMap<String, String> {
-    req.headers()
+fn display_headers(headers: &HeaderMap) -> BTreeMap<&str, &str> {
+    headers
         .iter()
         .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.as_str().to_string(), v.to_string()))
+            let key = name.as_str();
+            if value.is_sensitive()
+                || matches!(
+                    key,
+                    "cookie"
+                        | "set-cookie"
+                        | "authorization"
+                        | "proxy-authorization"
+                        | "cf-access-jwt-assertion"
+                        | "cf-access-client-secret"
+                )
+                || key.ends_with("-token")
+                || key.ends_with("-api-key")
+                || key == "api-key"
+            {
+                return None;
+            }
+            Some((key, value.to_str().ok()?))
         })
         .collect()
 }
 
-// Serve JSON response
-async fn serve_json(
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-) -> Result<Response<BoxBody>, Infallible> {
-    let ip = extract_client_ip(&req, peer_addr);
-
-    // Check if full output is requested via query parameter
-    let query = req.uri().query().unwrap_or("");
-    let full_output = query.contains("full=true") || query.contains("full=1");
-
-    let json = if full_output {
-        let user_agent = extract_user_agent(&req);
-        let headers = collect_headers(&req);
-
-        let response = WhoAmIResponse {
-            ip,
-            user_agent,
-            headers,
-        };
-
-        serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
-    } else {
-        let response = SimpleResponse { ip };
-        serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
-    };
-
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
-        .body(Full::new(Bytes::from(json)).map_err(|e| match e {}).boxed())
-        .unwrap();
-
-    Ok(response)
-}
-
-// Serve plain text response
-async fn serve_text(
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-) -> Result<Response<BoxBody>, Infallible> {
-    let ip = extract_client_ip(&req, peer_addr);
-    let user_agent = extract_user_agent(&req);
-    let headers = collect_headers(&req);
-
-    let mut text = format!("Client IP: {}\n", ip);
-    text.push_str(&format!("User-Agent: {}\n\n", user_agent));
-    text.push_str("Request Headers:\n");
-
-    for (name, value) in headers.iter() {
-        text.push_str(&format!("  {}: {}\n", name, value));
-    }
-
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from(text)).map_err(|e| match e {}).boxed())
-        .unwrap();
-
-    Ok(response)
-}
-
-// Serve HTML response
-async fn serve_html(
-    req: Request<Incoming>,
-    peer_addr: SocketAddr,
-) -> Result<Response<BoxBody>, Infallible> {
-    let ip = extract_client_ip(&req, peer_addr);
-    let user_agent = extract_user_agent(&req);
-    let headers = collect_headers(&req);
-
-    // Build headers HTML
-    let mut headers_html = String::new();
-    for (name, value) in headers.iter() {
-        headers_html.push_str(&format!(
-            r#"<div class="header-item"><span class="header-name">{}</span><span class="header-value">{}</span></div>"#,
-            html_escape(name),
-            html_escape(value)
-        ));
-    }
-
-    let html = HTML_TEMPLATE
-        .replace("{IP_ADDRESS}", &html_escape(&ip))
-        .replace("{USER_AGENT}", &html_escape(&user_agent))
-        .replace("{HEADERS}", &headers_html);
-
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/html; charset=utf-8")
-        .body(Full::new(Bytes::from(html)).map_err(|e| match e {}).boxed())
-        .unwrap();
-
-    Ok(response)
-}
-
-// Serve health check
-async fn serve_health() -> Result<Response<BoxBody>, Infallible> {
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/plain")
-        .body(Full::new(Bytes::from("OK")).map_err(|e| match e {}).boxed())
-        .unwrap();
-
-    Ok(response)
-}
-
-// Serve 404 response
-async fn serve_404() -> Result<Response<BoxBody>, Infallible> {
-    let response = Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header("content-type", "text/plain")
-        .body(
-            Full::new(Bytes::from("404 Not Found"))
-                .map_err(|e| match e {})
-                .boxed(),
-        )
-        .unwrap();
-
-    Ok(response)
-}
-
-// Simple HTML escaping
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -350,45 +208,97 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-// Main request handler with routing
-async fn handle_request(
-    req: Request<Incoming>,
+impl ClientInfo<'_> {
+    fn html(&self) -> String {
+        // Split first so header text cannot introduce another template slot.
+        let (prefix, suffix) = HTML_TEMPLATE.split_once("{HEADERS}").unwrap();
+        let mut html = prefix
+            .replace("{IP_ADDRESS}", &self.ip.to_string())
+            .replace("{USER_AGENT}", &html_escape(self.user_agent));
+        for (name, value) in &self.headers {
+            html.push_str(&format!(
+                r#"<div class="header-item"><span class="header-name">{}</span><span class="header-value">{}</span></div>"#,
+                html_escape(name), html_escape(value)
+            ));
+        }
+        html.push_str(suffix);
+        html
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!(
+            "Client IP: {}\nUser-Agent: {}\n\nRequest Headers:\n",
+            self.ip, self.user_agent
+        );
+        for (name, value) in &self.headers {
+            text.push_str(&format!("  {name}: {value}\n"));
+        }
+        text
+    }
+}
+
+async fn handle_request<B>(
+    req: Request<B>,
     peer_addr: SocketAddr,
-) -> Result<Response<BoxBody>, Infallible> {
-    // Extract data for logging before moving req
-    let method = req.method().clone();
-    let uri = req.uri().clone();
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let ip = client_ip(req.headers(), peer_addr.ip());
     let user_agent = req
         .headers()
         .get("user-agent")
         .and_then(|ua| ua.to_str().ok())
-        .unwrap_or("-")
-        .to_string();
-    let client_ip = extract_client_ip(&req, peer_addr);
-
-    let response = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/") => serve_html(req, peer_addr).await,
-        (&Method::GET, "/json") => serve_json(req, peer_addr).await,
-        (&Method::GET, "/api") => serve_json(req, peer_addr).await,
-        (&Method::GET, "/text") => serve_text(req, peer_addr).await,
-        (&Method::GET, "/health") => serve_health().await,
-        _ => serve_404().await,
+        .unwrap_or("Unknown");
+    let details = || ClientInfo {
+        ip,
+        user_agent,
+        headers: display_headers(req.headers()),
     };
+    let mut response = Response::builder()
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("x-frame-options", "DENY")
+        .header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
 
-    // Log access in Combined Log Format style
-    let status = response.as_ref().ok().map(|r| r.status().as_u16()).unwrap_or(500);
-    let now = Local::now();
+    let (content_type, body) = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/") => ("text/html; charset=utf-8", Bytes::from(details().html())),
+        (&Method::GET, "/json" | "/api") => {
+            let full = req
+                .uri()
+                .query()
+                .unwrap_or("")
+                .split('&')
+                .any(|pair| matches!(pair, "full=true" | "full=1"));
+            let json = if full {
+                serde_json::to_vec(&details()).unwrap()
+            } else {
+                response = response.header("access-control-allow-origin", "*");
+                serde_json::to_vec(&serde_json::json!({"ip": ip})).unwrap()
+            };
+            ("application/json", Bytes::from(json))
+        }
+        (&Method::GET, "/text") => ("text/plain; charset=utf-8", Bytes::from(details().text())),
+        (&Method::GET, "/health") => ("text/plain", Bytes::from_static(b"OK")),
+        _ => {
+            response = response.status(StatusCode::NOT_FOUND);
+            ("text/plain", Bytes::from_static(b"404 Not Found"))
+        }
+    };
+    let response = response
+        .header("content-type", content_type)
+        .body(Full::new(body))
+        .unwrap();
+
+    // Omit query strings, which can contain credentials.
     println!(
-        "{} - - [{}] \"{} {} HTTP/1.1\" {} - \"{}\"",
-        client_ip,
-        now.format("%d/%b/%Y:%H:%M:%S %z"),
-        method,
-        uri,
-        status,
+        r#"{} - - [{}] "{} {} HTTP/1.1" {} - {:?}"#,
+        ip,
+        jiff::ZonedDateTime::now().strftime("%d/%b/%Y:%H:%M:%S %z"),
+        req.method(),
+        req.uri().path(),
+        response.status().as_u16(),
         user_agent
     );
-
-    response
+    Ok(response)
 }
 
 // Get port from environment variable or use default
@@ -402,7 +312,8 @@ fn get_port() -> u16 {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = get_port();
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let addr = SocketAddr::new(host.parse()?, port);
 
     let listener = TcpListener::bind(addr).await?;
     println!("🚀 WhoAmI server listening on http://{}", addr);
@@ -420,6 +331,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         tokio::spawn(async move {
             if let Err(err) = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(std::time::Duration::from_secs(15))
                 .serve_connection(io, service_fn(move |req| handle_request(req, peer_addr)))
                 .await
             {
@@ -428,3 +341,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

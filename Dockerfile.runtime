@@ -7,6 +7,7 @@ ARG TARGETARCH
 
 # Copy the pre-built binary for the target architecture
 COPY binaries/${TARGETARCH}/whoami-linux-* /whoami
+USER 65532:65532
 
 # Set default port (can be overridden with -e PORT=8080)
 ENV PORT=3000

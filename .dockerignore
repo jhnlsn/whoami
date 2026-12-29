@@ -1,9 +1,5 @@
-target/
-.git/
-.github/
-.gitignore
-*.md
-.claude/
-.dockerignore
-Dockerfile
-Dockerfile.runtime
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!binaries/
